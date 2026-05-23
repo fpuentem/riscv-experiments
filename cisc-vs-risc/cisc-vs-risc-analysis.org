@@ -1,0 +1,392 @@
+#+TITLE: CISC vs RISC — Microprogramming & Disassembly Analysis
+#+AUTHOR: Fabricio Puente Mansilla
+#+DATE: %<%Y-%m-%d>
+#+PROPERTY: header-args :mkdirp yes
+#+STARTUP: overview
+#+STARTUP: indent
+#+OPTIONS: toc:t num:t
+
+* Background: Microprogramming & the CISC Microinstruction Layer
+:PROPERTIES:
+:CREATED: <2026-05-19 Tue>
+:TAGS: risc-v cisc x86 microprogramming computer-architecture
+:END:
+
+** The Core Problem CISC Was Solving
+
+In the 1970s, there was a *semantic gap* between high-level languages
+(FORTRAN, COBOL) and what hardware could do. The solution was: /make
+the hardware smarter/ — add complex instructions that map closely to
+HLL constructs.
+
+Implementing dozens of complex, variable-length instructions directly
+in hardware logic becomes a nightmare. Enter *microprogramming*.
+
+** The Two-Level Execution Model
+
+#+begin_example
+Your Code (Assembly / Machine Code)
+         │
+         │  MOV AX, [BX+SI+4]   ← macroinstruction (what YOU write)
+         ▼
+   Control Store (ROM)
+         │
+         │  μop1: MAR ← BX + SI
+         │  μop2: MAR ← MAR + 4
+         │  μop3: MDR ← MEM[MAR]
+         │  μop4: AX  ← MDR
+         ▼
+   Actual Hardware (ALU, registers, buses)
+#+end_example
+
+- *Macroinstruction*: what the ISA exposes to the programmer
+- *Microinstructions (μops)*: primitive operations that drive datapath
+  signals directly — live in a special ROM called the *Control Store*
+
+** What a Microinstruction Looks Like
+
+A microinstruction is a *wide bit vector* where each bit/field controls
+a specific hardware signal:
+
+#+begin_example
+| ALU_OP | SRC_A | SRC_B | DST | MEM_READ | MEM_WRITE | NEXT_μPC |
+|  ADD   |  BX   |  SI   | MAR |    0     |     0     |  μPC+1   |
+#+end_example
+
+Each microinstruction fires in *one clock cycle* and directly sets mux
+selectors, ALU control lines, register enables, bus drivers, etc.
+
+** The Microsequencer
+
+1. Fetch macroinstruction → decode its opcode
+2. Use opcode as an *index into the control store* (like a jump table)
+3. Execute the microprogram sequence for that instruction
+4. When done, fetch the next macroinstruction
+
+This is why CISC CPUs could have hundreds of complex instructions —
+you just write a new microprogram for each one, *no new hardware
+needed*. Adding =ENTER=/=LEAVE= (x86 stack frame setup) was a firmware
+update, not a chip redesign.
+
+** Why This Matters for x86 Today
+
+Modern x86 CPUs (Intel/AMD) *still do this*, but inverted in philosophy:
+
+- The *frontend* decodes x86 macroinstructions into *μops* (1–4 per
+  instruction)
+- The *backend* is a RISC-like out-of-order engine that executes those
+  μops
+- Intel calls this the "micro-op fusion/decode" stage
+
+Modern x86 is literally *a RISC core wearing a CISC costume*. The x86
+ISA is preserved for compatibility, but internally it has been RISC
+since the Pentium Pro (P6, 1995).
+
+** RISC-V's Counter-Argument
+
+Patterson & Hennessy (~1980): /the microprogram layer is overhead —
+just expose the microinstructions directly as the ISA/.
+
+That is essentially what RISC-V does:
+- Fixed 32-bit width (or 16-bit compressed)
+- Executes in a single pipeline stage
+- No hidden firmware layer beneath it
+
+What you see is what the hardware does — no microcode indirection.
+
+** Historical Note: Wilkes (1951)
+
+Maurice Wilkes invented microprogramming at Cambridge in *1951*. His
+insight: the control unit of a CPU is itself a program — store it in
+ROM and make it table-driven rather than hardwired.
+
+* Experiment: Compiling C for x86-64 and RISC-V
+:PROPERTIES:
+:TAGS: experiment compilation cross-compile
+:END:
+
+** The C Source
+
+#+begin_src c :tangle sum.c
+  #include <stdint.h>
+
+  int32_t dot_product(int32_t *a, int32_t *b, int32_t n) {
+      int32_t sum = 0;
+      for (int i = 0; i < n; i++)
+          sum += a[i] * b[i];
+      return sum;
+  }
+#+end_src
+
+A dot product is ideal for this comparison because it involves:
+- Pointer arithmetic (where CISC scaled addressing shines)
+- A memory load + ALU operation pattern (=imul mem, reg= on x86)
+- A simple loop (branch behavior is comparable)
+
+** Install Toolchains
+
+#+begin_src sh
+  # x86-64 (likely already present)
+  sudo apt install gcc binutils
+
+  # RISC-V cross-compiler
+  sudo apt install gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu
+#+end_src
+
+** Compile and Disassemble
+
+#+begin_src sh
+  # ── x86-64 ───────────────────────────────────────────────────
+  gcc -O1 -o sum_x86.o -c sum.c
+  objdump -d --no-show-raw-insn sum_x86.o
+
+  # ── RISC-V ───────────────────────────────────────────────────
+  riscv64-linux-gnu-gcc -O1 -o sum_riscv.o -c sum.c
+  riscv64-linux-gnu-objdump -d --no-show-raw-insn sum_riscv.o
+#+end_src
+
+Flags rationale:
+- =-O1= :: Light optimization. Removes noise (stack spills at =-O0=)
+  without triggering SIMD auto-vectorization (=-O2=/-O3=).
+- =-c= :: Compile only, no linking. Keeps disassembly clean (just your
+  function, no libc glue).
+- =--no-show-raw-insn= :: Hides hex encoding for readable output.
+
+** Quick Instruction Count
+
+#+begin_src sh
+  # Count instructions per function (exclude objdump metadata lines)
+  echo "=== x86-64 ===" && \
+    objdump -d --no-show-raw-insn sum_x86.o \
+    | grep -v "^$\|file\|format\|Disassembly\|<" | wc -l
+
+  echo "=== RISC-V ===" && \
+    objdump -d --no-show-raw-insn sum_riscv.o \
+    | grep -v "^$\|file\|format\|Disassembly\|<" | wc -l
+#+end_src
+
+* x86-64 Annotated Disassembly
+:PROPERTIES:
+:TAGS: x86 disassembly cisc
+:END:
+
+Calling convention (System V AMD64 ABI): =rdi=a*=, =rsi=b*=, =edx=n=
+
+#+begin_src asm
+                                  ; ── Guard: if (n <= 0) return 0 ──────────────────────────────
+
+  0:   endbr64               ; CET security hint (Control-flow Enforcement)
+                             ; Intel shadow stack — irrelevant for analysis
+
+  4:   test   %edx,%edx      ; edx & edx → sets flags, checks n==0 or n<0
+  6:   jle    2c             ; jump to early-exit if n <= 0
+
+  ; ── Setup ────────────────────────────────────────────────────
+
+  8:   mov    %edx,%edx      ; zero-extends edx→rdx  (kills upper 32 bits)
+                             ; looks redundant but ensures safe 64-bit use
+  a:   mov    $0x0,%eax      ; i = 0  (loop counter + array index)
+  f:   mov    $0x0,%r8d      ; sum = 0
+
+  ; ── Loop body (6 instructions) ───────────────────────────────
+
+  15:  mov  (%rdi,%rax,4),%ecx   ; ecx = a[i]
+                                 ; Scaled indexed addressing: base + index*4
+                                 ; Address calc + load fused into 1 instruction
+
+  18:  imul (%rsi,%rax,4),%ecx   ; ecx *= b[i]
+                                 ; Load b[i] AND multiply — 1 macroinstruction
+                                 ; Internally ~4 μops: addr_calc, load, mul, wb
+                                 ; This is the most CISC moment in the dump
+
+  1c:  add    %ecx,%r8d      ; sum += ecx
+  1f:  add    $0x1,%rax      ; i++
+  23:  cmp    %rdx,%rax      ; i == n ?
+  26:  jne    15             ; loop back if not
+
+  ; ── Epilogue ─────────────────────────────────────────────────
+
+  28:  mov    %r8d,%eax      ; return value in eax (System V ABI)
+  2b:  ret
+
+  ; ── Early exit (n <= 0) ──────────────────────────────────────
+
+  2c:  mov    $0x0,%r8d      ; sum = 0
+  32:  jmp    28             ; jump to epilogue → return 0
+#+end_src
+
+** Key CISC Moments
+
+*** Scaled Indexed Addressing (line =15=)
+
+#+begin_example
+(%rdi, %rax, 4)  →  MEM[ rdi + rax*4 ]
+#+end_example
+
+The CPU computes =base + index * scale= and loads from memory *as part
+of the MOV itself*. On RISC-V this requires 2–3 separate instructions
+(=slli= to shift, =add= for base, then =lw= to load).
+
+*** Memory Source Operand on IMUL (line =18=)
+
+#+begin_example
+imul (%rsi,%rax,4), %ecx
+#+end_example
+
+In one macroinstruction this:
+1. Computes address =rsi + rax*4=
+2. Loads from memory
+3. Multiplies with =ecx=
+4. Writes result back to =ecx=
+
+Internally the CPU breaks this into ~4 μops. RISC-V needs explicit
+=lw= + =mul= as separate instructions.
+
+* RISC-V Annotated Disassembly
+:PROPERTIES:
+:TAGS: risc-v disassembly
+:END:
+
+Calling convention (RISC-V psABI): =a0=a*=, =a1=b*=, =a2=n=
+
+#+begin_src asm
+  ; ── Guard: if (n <= 0) goto .L4 ─────────────────────────────
+
+  0:   blez    a2, .L4       ; if n <= 0 jump to return 0
+                             ; Fuses compare+branch in 1 instruction
+                             ; x86 needed: test + jle (2 instructions)
+
+  ; ── Setup: compute loop END pointer ─────────────────────────
+  ; No scaled indexing available → must manually compute &a[n]
+  ; Loop termination uses pointer comparison instead of counter
+
+  4:   mv      a5, a0        ; a5 = a  (pointer to current a[i])
+  6:   addiw   a3, a2, -1    ; a3 = n - 1  (32-bit operation)
+  a:   slli    a4, a3, 0x20  ; a4 = (n-1) << 32  ← sign-extension trick
+  e:   srli    a3, a4, 0x1e  ; a3 = a4 >> 30  →  effectively (n-1) * 4
+                             ; << 32 flushes upper bits, >> 30 = << 2 = *4
+                             ; zero-cost sign-extension + scale in 2 insn
+  12:  addi    a0, a0, 4     ; a0 = a + 4  (points past first element)
+  14:  add     a3, a3, a0    ; a3 = &a[n]  (end pointer sentinel)
+  16:  li      a0, 0         ; sum = 0  (a0 register reused)
+
+  ; ── Loop body (.L3) ──────────────────────────────────────────
+
+  18:  lw      a2, 0(a5)     ; a2 = *a5  → load a[i]  (explicit load)
+  1a:  lw      a4, 0(a1)     ; a4 = *a1  → load b[i]  (explicit load)
+  1c:  mulw    a4, a4, a2    ; a4 = a4 * a2  (32-bit multiply)
+  20:  addw    a0, a0, a4    ; sum += a4  (32-bit add)
+  22:  addi    a5, a5, 4     ; a5 += 4  (advance pointer to a[i+1])
+  24:  addi    a1, a1, 4     ; a1 += 4  (advance pointer to b[i+1])
+  26:  bne     a5, a3, .L3   ; if a5 != end_ptr → loop
+
+  2a:  ret
+
+  ; ── Early exit ───────────────────────────────────────────────
+
+  2c:  li      a0, 0         ; return 0
+  2e:  ret
+#+end_src
+
+** Compiler's Sign-Extension Trick (lines =a=–=e=)
+
+The compiler needs =n * 4= (byte stride) but =n= is =int32_t= living in a
+64-bit register. Naively doing =slli a3, a2, 2= could propagate garbage
+from the upper 32 bits. GCC instead does:
+
+#+begin_example
+(n-1) << 32  →  >> 30  =  (n-1) << 2  =  (n-1) * 4
+#+end_example
+
+The =<< 32= flushes the upper bits out completely. The =>> 30= brings it
+back while simultaneously multiplying by 4. Zero extra cost.
+
+** Pointer Bumping Instead of Indexed Addressing
+
+Without scaled addressing (=base + i*4=), incrementing an index and
+computing the address each iteration is wasteful. GCC instead *advances
+the pointer directly* (=addi a5, a5, 4=) and uses a precomputed end
+pointer as the loop sentinel. Cleaner in RISC-V's model.
+
+* Head-to-Head Comparison
+:PROPERTIES:
+:TAGS: analysis comparison
+:END:
+
+** Instruction Count
+
+| Section    | x86-64 | RISC-V |
+|------------+--------+--------|
+| Setup      |      4 |      7 |
+| Loop body  |      6 |     10 |
+| Epilogue   |      2 |      1 |
+| Early exit |      2 |      2 |
+|------------+--------+--------|
+| *Total*      |     *14* |     *20* |
+#+TBLFM: @6$2=vsum(@2..@5)::@6$3=vsum(@2..@5)
+
+** Philosophy Comparison: =a[i] * b[i]=
+
+#+begin_example
+x86-64  │  imul (%rsi,%rax,4), %ecx
+        │   └── 1 macroinstruction
+        │       └── μops: addr_calc, mem_read, multiply  (hidden from ISA)
+
+RISC-V  │  lw   a2, 0(a5)      ; load a[i]
+        │  lw   a4, 0(a1)      ; load b[i]
+        │  mulw a4, a4, a2     ; multiply
+        │   └── 3 macroinstructions
+        │       └── each IS essentially a μop
+#+end_example
+
+** Key Takeaways
+
+- *CISC has fewer instructions* ✓ — x86 loop body is 6 vs 10
+- *But not fewer operations* — the μop count is similar; x86 just hides them
+- *RISC-V pays off elsewhere* — easier pipelining, simpler decode, no
+  microcode ROM, better for out-of-order scheduling (all ops explicit)
+- *Modern x86 converts itself* — x86 CPUs decode to internal μops
+  before execution, effectively becoming a RISC core at runtime
+- *RISC-V output ≈ x86 internal μop stream* — what you see in RISC-V
+  disassembly is close to what Intel/AMD execute internally
+
+* Next Steps
+:PROPERTIES:
+:TAGS: todo experiment
+:END:
+
+** TODO Compile with =-O2= and compare auto-vectorization
+
+#+begin_src sh
+  gcc -O2 -o sum_x86_O2.o -c sum.c
+  objdump -d --no-show-raw-insn sum_x86_O2.o
+#+end_src
+
+With =-O2= GCC may emit SSE/AVX instructions (=vmovdqu=, =vpmulld=,
+=vphaddd=) that process 4–8 elements per iteration. This is the CISC
+philosophy taken to its logical extreme — SIMD as complex
+macroinstructions hiding enormous parallelism.
+
+** TODO Try RV64GV (RISC-V Vector extension)
+
+#+begin_src sh
+  riscv64-linux-gnu-gcc -O2 -march=rv64gcv -o sum_riscv_vec.o -c sum.c
+  riscv64-linux-gnu-objdump -d --no-show-raw-insn sum_riscv_vec.o
+#+end_src
+
+The Vector extension (=V=) brings RISC-V's answer to SIMD. Interesting
+to compare the vectorized versions of both.
+
+** TODO Inspect μop breakdown with =perf= (on native x86)
+
+#+begin_src sh
+  # Requires a small test harness calling dot_product in a loop
+  perf stat -e instructions,uops_issued.total ./test_sum
+#+end_src
+
+This lets you observe the actual μop count vs macroinstruction count
+at runtime, making the CISC hidden-complexity argument concrete.
+
+** TODO Read: Hennessy & Patterson — Computer Architecture: A Quantitative Approach
+Chapter 1 covers the RISC vs CISC debate with original benchmark data.
+#+end_src

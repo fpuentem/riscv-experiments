@@ -1,0 +1,483 @@
+#+TITLE: RISC-V Registers & RV32IM Assembly Testbench
+#+AUTHOR: Fabricio Puente
+#+DATE: <2026-05-23 Sat>
+#+PROPERTY: header-args:asm  :mkdirp yes
+#+PROPERTY: header-args:sh   :mkdirp yes
+#+STARTUP: overview
+#+STARTUP: indent
+#+OPTIONS: toc:t num:t
+
+* RISC-V Register File
+:PROPERTIES:
+:TAGS: risc-v registers abi calling-convention
+:END:
+
+There are *32 integer registers* (=x0= – =x31=), each 32-bit wide on RV32.
+Every register has a numeric name (=x0 =– =x31=) and an *ABI alias* used in
+assembly. Always prefer the ABI name — it communicates intent.
+
+** Complete Register Map
+
+| Register | ABI Name | Role                            | Saved by |
+|----------+----------+---------------------------------+----------|
+| x0       | =zero=     | Hardwired 0 — writes ignored    | —        |
+| x1       | =ra=       | Return address                  | Caller   |
+| x2       | =sp=       | Stack pointer                   | Callee   |
+| x3       | =gp=       | Global pointer (linker-managed) | —        |
+| x4       | =tp=       | Thread pointer (TLS base)       | —        |
+| x5–x7    | =t0–t2=    | Temporaries                     | Caller   |
+| x8       | =s0= / =fp=  | Saved register / frame pointer  | Callee   |
+| x9       | =s1=       | Saved register                  | Callee   |
+| x10–x11  | =a0–a1=    | Function args + *return values*   | Caller   |
+| x12–x17  | =a2–a7=    | Function arguments              | Caller   |
+| x18–x27  | =s2–s11=   | Saved registers                 | Callee   |
+| x28–x31  | =t3–t6=    | Temporaries                     | Caller   |
+
+** Caller-saved vs Callee-saved
+
+This distinction is the most important ABI concept when writing assembly manually.
+
+#+begin_example
+Caller-saved (a0–a7, t0–t6, ra):
+  → If YOU call a function, assume these get clobbered after the call.
+  → Save them to the stack yourself before the call if you need them after.
+
+Callee-saved (s0–s11, sp):
+  → If YOUR function uses these, YOU must restore them before ret.
+  → The caller trusts these registers survive across any call.
+#+end_example
+
+A common mistake: forgetting that =ra= is *caller-saved*. If your function
+calls another function, =ra= gets overwritten by =call=. You must save it
+to the stack in your prologue.
+
+** The =zero= Register — Why It Exists
+
+Hardwiring =x0= to zero *eliminates entire instruction classes* — RISC-V
+has no dedicated =MOV=, =CLR=, or =NEG= opcodes because =zero= makes them
+all expressible with existing instructions. The assembler expands these
+pseudoinstructions automatically:
+
+#+begin_src asm
+  mv   a0, a1       # → addi  a0, a1, 0      move
+  li   a0, 0        # → addi  a0, zero, 0    load immediate zero
+  neg  a0, a1       # → sub   a0, zero, a1   negate
+  nop               # → addi  zero, zero, 0  no-op (discard write)
+  beqz a0, label    # → beq   a0, zero, label  branch if zero
+  seqz a0, a1       # → sltiu a0, a1, 1      set if equal zero
+#+end_src
+
+Writes to =zero= are silently discarded, which is also useful as a
+"throw away" destination when you only care about side effects (e.g.,
+=add zero, a0, a1= to set nothing but burn a cycle — not common, but legal).
+
+* RV32IM Testbench Setup on Debian/Ubuntu
+:PROPERTIES:
+:TAGS: toolchain qemu setup environment
+:END:
+
+** Install the Toolchain
+
+#+begin_src sh
+  # Assembler, linker, objdump — RISC-V binutils
+  sudo apt install binutils-riscv64-linux-gnu
+
+  # GCC cross-compiler (C + inline asm, also provides as/ld)
+  sudo apt install gcc-riscv64-linux-gnu
+
+  # QEMU userspace — runs RV32 ELF directly on your x86 host
+  # Intercepts ecall → translates to host Linux syscalls
+  sudo apt install qemu-user qemu-user-static
+
+  # Spike — official RISC-V ISA reference simulator (optional)
+  sudo apt install spike
+  # If not available: sudo apt install -t bookworm-backports spike
+#+end_src
+
+QEMU userspace (=qemu-riscv32=) is the recommended path for learning:
+it runs your ELF binary directly without a full OS image, and Linux
+syscalls (=write=, =exit=, etc.) work transparently.
+
+** Project Structure
+
+#+begin_example
+rv32-asm/
+├── Makefile
+├── hello.s          ← syscall example
+├── dot_product.s    ← arithmetic example
+└── factorial.s      ← stack/call example
+#+end_example
+
+** Makefile
+:PROPERTIES:
+:TAGS: makefile build
+:END:
+
+#+begin_src makefile :tangle Makefile
+  AS      = riscv64-linux-gnu-as
+  LD      = riscv64-linux-gnu-ld
+  OBJDUMP = riscv64-linux-gnu-objdump
+  QEMU    = qemu-riscv32
+
+  # RV32IM — 32-bit base + integer multiply/divide
+  # ilp32  — int, long, pointer all 32-bit (no float ABI)
+  # -mno-relax — disable linker relaxation (cleaner disassembly for learning)
+  ASFLAGS = -march=rv32im -mabi=ilp32 -mno-relax
+  LDFLAGS = -m elf32lriscv
+
+  TARGET = main
+
+  all: $(TARGET)
+
+  %.o: %.s
+  	$(AS) $(ASFLAGS) -o $@ $<
+
+  $(TARGET): $(TARGET).o
+  	$(LD) $(LDFLAGS) -o $@ $<
+
+  run: $(TARGET)
+  	$(QEMU) $(TARGET)
+
+  dump: $(TARGET).o
+  	$(OBJDUMP) -d --no-show-raw-insn $<
+
+  dump-full: $(TARGET)
+  	$(OBJDUMP) -d --no-show-raw-insn $(TARGET)
+
+  clean:
+  	rm -f *.o $(TARGET)
+
+  .PHONY: all run dump dump-full clean
+#+end_src
+
+** Build & Run Workflow
+
+#+begin_src sh
+  # Assemble → link → run → inspect (one file, e.g. hello.s as main.s)
+  cp hello.s main.s
+  make
+  make run
+  make dump          # disassemble .o (before linking — sees relocations)
+  make dump-full     # disassemble linked ELF (sees resolved addresses)
+#+end_src
+
+** Manual Commands (without Makefile)
+
+#+begin_src sh
+  # Assemble
+  riscv64-linux-gnu-as -march=rv32im -mabi=ilp32 -mno-relax \
+      -o hello.o hello.s
+
+  # Link
+  riscv64-linux-gnu-ld -m elf32lriscv -o hello hello.o
+
+  # Run
+  qemu-riscv32 hello
+
+  # Disassemble object file
+  riscv64-linux-gnu-objdump -d --no-show-raw-insn hello.o
+
+  # Disassemble linked ELF (shows real addresses + PLT stubs)
+  riscv64-linux-gnu-objdump -d --no-show-raw-insn hello
+
+  # Show raw encoding too (useful for studying instruction formats)
+  riscv64-linux-gnu-objdump -d hello.o
+#+end_src
+
+* Assembly Examples (RV32IM)
+:PROPERTIES:
+:TAGS: assembly examples rv32im
+:END:
+
+** Example 1 — Hello World via =ecall=
+:PROPERTIES:
+:TAGS: syscall ecall hello-world
+:END:
+
+Demonstrates the Linux RISC-V syscall ABI. Syscall number goes in =a7=,
+arguments in =a0=–=a5=, return value in =a0=.
+
+#+begin_src asm :tangle hello.s
+  # hello.s — write() + exit() via Linux ecall
+          # Syscall numbers (RV32 Linux): write=64, exit=93
+
+      .section .rodata
+  msg:
+      .string "Hello, RISC-V!\n"
+  msg_len = . - msg               # assembler computes byte length
+
+      .section .text
+      .global _start
+
+  _start:
+      # write(fd=1, buf=msg, count=msg_len)
+      li      a0, 1               # a0 = fd (stdout)
+      la      a1, msg             # a1 = buf pointer
+      li      a2, msg_len         # a2 = byte count
+      li      a7, 64              # a7 = syscall number (write)
+      ecall                       # → kernel
+
+      # exit(status=0)
+      li      a0, 0               # a0 = exit status
+      li      a7, 93              # a7 = syscall number (exit)
+      ecall
+#+end_src
+
+Build and run:
+
+#+begin_src sh
+  riscv64-linux-gnu-as -march=rv32im -mabi=ilp32 -o hello.o hello.s
+  riscv64-linux-gnu-ld -m elf32lriscv -o hello hello.o
+  qemu-riscv32 hello
+  # → Hello, RISC-V!
+#+end_src
+
+** Example 2 — Dot Product (mirrors our GCC disassembly)
+:PROPERTIES:
+:TAGS: arithmetic loop dot-product
+:END:
+
+Handwritten RV32IM dot product — compare directly with the GCC =-O1=
+output we analyzed earlier. Notice the explicit =slli + add + lw=
+sequence where x86 used a single scaled-indexed =imul=.
+
+#+begin_src asm :tangle dot_product.s
+  # dot_product.s
+  # int32_t dot_product(int32_t *a, int32_t *b, int32_t n)
+  #
+  # Arguments:  a0=a*, a1=b*, a2=n
+  # Returns:    a0=sum
+  # Clobbers:   t0-t4 (caller-saved, safe to use freely)
+
+      .section .text
+      .global dot_product
+
+  dot_product:
+      blez    a2, .Lexit          # if n <= 0 → return 0
+
+      li      t0, 0               # t0 = sum = 0
+      li      t1, 0               # t1 = i   = 0
+
+  .Lloop:
+      # Compute byte offset: i * 4 (int32_t = 4 bytes)
+      slli    t2, t1, 2           # t2 = i << 2  (= i * 4)
+
+      # Load a[i]
+      add     t3, a0, t2          # t3 = &a[i]
+      lw      t3, 0(t3)           # t3 = a[i]
+
+      # Load b[i]
+      add     t4, a1, t2          # t4 = &b[i]
+      lw      t4, 0(t4)           # t4 = b[i]
+
+      # Accumulate
+      mul     t3, t3, t4          # t3 = a[i] * b[i]   (M extension)
+      add     t0, t0, t3          # sum += t3
+
+      addi    t1, t1, 1           # i++
+      blt     t1, a2, .Lloop      # if i < n → loop
+
+  .Lexit:
+      mv      a0, t0              # return sum
+      ret                         # pseudoinstruction → jalr zero, ra, 0
+#+end_src
+
+Test harness in C (mix C + asm):
+
+#+begin_src c :tangle test_dot.c
+  #include <stdint.h>
+  #include <stdio.h>
+
+  /* Defined in dot_product.s */
+  int32_t dot_product(int32_t *a, int32_t *b, int32_t n);
+
+  int main(void) {
+      int32_t a[] = {1, 2, 3, 4};
+      int32_t b[] = {5, 6, 7, 8};
+      /* Expected: 1*5 + 2*6 + 3*7 + 4*8 = 5+12+21+32 = 70 */
+      int32_t result = dot_product(a, b, 4);
+      printf("dot_product = %d (expected 70)\n", result);
+      return 0;
+  }
+#+end_src
+
+#+begin_src sh
+  # Compile and link the C harness with our asm function
+  riscv64-linux-gnu-as -march=rv32im -mabi=ilp32 -o dot_product.o dot_product.s
+
+  riscv64-linux-gnu-gcc -march=rv32im -mabi=ilp32 \
+      -o test_dot test_dot.c dot_product.o \
+      -static -lc
+
+  qemu-riscv32 test_dot
+  # → dot_product = 70 (expected 70)
+#+end_src
+
+** Example 3 — Recursive Factorial (Stack Frame & ABI Discipline)
+:PROPERTIES:
+:TAGS: stack frame calling-convention recursion factorial
+:END:
+
+The most instructive example for understanding the ABI. Pay attention
+to *why* each register is saved — this is the calling convention in action.
+
+#+begin_src asm :tangle factorial.s
+  # factorial.s — recursive factorial
+  # int32_t factorial(int32_t n)
+  #
+  # Argument:  a0 = n
+  # Returns:   a0 = n!
+
+      .section .text
+      .global factorial
+
+  factorial:
+      # ── Prologue ────────────────────────────────────────────
+      # We call another function (recursive), so we must save:
+      #   ra  — will be clobbered by 'call factorial'
+      #   s0  — callee-saved; we use it to hold n across the call
+      addi    sp, sp, -8          # grow stack (2 words = 8 bytes)
+      sw      ra, 4(sp)           # save return address
+      sw      s0, 0(sp)           # save s0 (callee-saved contract)
+
+      mv      s0, a0              # s0 = n  (survives the recursive call;
+                                  #          a0 does not — it's caller-saved)
+
+      # ── Base case: n <= 1 → return 1 ────────────────────────
+      li      t0, 1
+      ble     a0, t0, .Lbase
+
+      # ── Recursive case: n * factorial(n-1) ──────────────────
+      addi    a0, s0, -1          # arg = n - 1
+      call    factorial           # a0 = factorial(n-1)
+                                  # NOTE: ra was just overwritten — fine,
+                                  # we saved it above.
+
+      mul     a0, s0, a0          # a0 = n * factorial(n-1)
+      j       .Lepilogue
+
+  .Lbase:
+      li      a0, 1               # return 1
+
+  .Lepilogue:
+      # ── Epilogue — restore in reverse order ─────────────────
+      lw      s0, 0(sp)           # restore s0
+      lw      ra, 4(sp)           # restore ra
+      addi    sp, sp, 8           # shrink stack
+      ret
+
+  # Stack layout during execution:
+  #
+  #   higher addr
+  #   ┌──────────┐ ← sp (before prologue / after epilogue)
+  #   │  ra      │ sp+4
+  #   │  s0      │ sp+0
+  #   └──────────┘ ← sp (after prologue addi sp, sp, -8)
+  #   lower addr
+#+end_src
+
+Test harness:
+
+#+begin_src c :tangle test_factorial.c
+  #include <stdint.h>
+  #include <stdio.h>
+
+  int32_t factorial(int32_t n);
+
+  int main(void) {
+      for (int i = 0; i <= 10; i++)
+          printf("%2d! = %d\n", i, factorial(i));
+      return 0;
+  }
+#+end_src
+
+#+begin_src sh
+  riscv64-linux-gnu-as -march=rv32im -mabi=ilp32 -o factorial.o factorial.s
+
+  riscv64-linux-gnu-gcc -march=rv32im -mabi=ilp32 \
+      -o test_factorial test_factorial.c factorial.o \
+      -static -lc
+
+  qemu-riscv32 test_factorial
+#+end_src
+
+* Reference: Pseudoinstructions
+:PROPERTIES:
+:TAGS: reference pseudoinstructions
+:END:
+
+The assembler expands these into 1 or 2 real instructions. Knowing
+them saves significant boilerplate and makes your intent clearer.
+
+| Pseudo      | Expands to                      | Notes                        |
+|-------------+---------------------------------+------------------------------|
+| =nop=         | =addi zero, zero, 0=              | No operation                 |
+| =mv rd, rs=   | =addi rd, rs, 0=                  | Register copy                |
+| =li rd, imm=  | =addi= or =lui+addi=                | Load any 32-bit immediate    |
+| =la rd, sym=  | =auipc + addi=                    | Load symbol address (PC-rel) |
+| =neg rd, rs=  | =sub rd, zero, rs=                | Negate                       |
+| =not rd, rs=  | =xori rd, rs, -1=                 | Bitwise NOT                  |
+| =seqz rd, rs= | =sltiu rd, rs, 1=                 | Set if == 0                  |
+| =snez rd, rs= | =sltu rd, zero, rs=               | Set if != 0                  |
+| =beqz rs, l=  | =beq rs, zero, l=                 | Branch if == 0               |
+| =bnez rs, l=  | =bne rs, zero, l=                 | Branch if != 0               |
+| =blez rs, l=  | =bge zero, rs, l=                 | Branch if <= 0               |
+| =bgtz rs, l=  | =blt zero, rs, l=                 | Branch if > 0                |
+| =j label=     | =jal zero, label=                 | Unconditional jump           |
+| =ret=         | =jalr zero, ra, 0=                | Return from function         |
+| =call sym=    | =auipc ra, off_hi; jalr ra, lo=   | Call function                |
+| =tail sym=    | =auipc t1, off_hi; jalr zero, lo= | Tail call (no ra save)       |
+
+* Reference: Linux Syscalls (RV32)
+:PROPERTIES:
+:TAGS: reference syscall linux
+:END:
+
+Syscall number in =a7=, arguments in =a0=–=a5=, return value in =a0=.
+
+| Syscall | Number | Args                    |
+|---------+--------+-------------------------|
+| =exit=    |     93 | a0=status               |
+| =write=   |     64 | a0=fd, a1=buf, a2=count |
+| =read=    |     63 | a0=fd, a1=buf, a2=count |
+| =brk=     |    214 | a0=addr                 |
+
+Full table: [[https://jborza.com/post/2021-05-11-riscv-linux-syscalls/][RISC-V Linux syscall reference]]
+
+* Next Steps
+:PROPERTIES:
+:TAGS: todo next-steps
+:END:
+
+** TODO Study instruction encoding formats (R/I/S/B/U/J types)
+Each RV32 format packs opcode, rd, rs1, rs2, funct3, funct7 differently.
+Run =objdump -d hello.o= (with raw insn, no =--no-show-raw-insn=) and
+decode a few manually against the spec.
+
+** TODO Add GDB debugging via QEMU
+#+begin_src sh
+  # Terminal 1 — run with GDB stub
+  qemu-riscv32 -g 1234 ./factorial
+
+  # Terminal 2 — connect GDB
+  riscv64-linux-gnu-gdb ./factorial
+  (gdb) target remote :1234
+  (gdb) layout asm
+  (gdb) layout regs
+  (gdb) stepi
+#+end_src
+
+** TODO Try RV32IMC (compressed instructions)
+Add =-march=rv32imc= and compare code size. The =C= extension provides
+16-bit encodings of common instructions (~30% code size reduction).
+
+** TODO Write an iterative version of factorial and compare disassembly
+The iterative version needs no stack frame. Demonstrates how the
+compiler's stack discipline decisions affect code size and performance.
+
+** TODO Read: RISC-V Spec Volume I (Unprivileged ISA)
+- Chapter 2: Base Integer Instruction Set (RV32I)
+- Chapter 7: M Standard Extension (multiply/divide)
+- Chapter 25: RISC-V Assembly Programmer's Handbook (pseudoinstructions)
+- [[https://github.com/riscv/riscv-isa-manual][github.com/riscv/riscv-isa-manual]]
+
